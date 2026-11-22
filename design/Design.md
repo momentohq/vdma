@@ -36,9 +36,10 @@ https://github.com/valkey-io/valkey/pull/4050
 ![vdma design](vdma.png)
 A worker thread per EFA manages libfabric resources. EFA requires the remote's address on
 the receiving side, so the server advertises every worker's address up front and the client
-holds them all. That lets the server pick a worker per transfer — the least loaded one —
-rather than pinning a client to a device and inheriting whatever imbalance the assignment
-happened to produce. A client that wants N EFA's worth of throughput on its own side still
+holds them all. That lets the server pick a worker per transfer rather than pinning a client to
+a device. It picks by key: the device the key's hash owns, so the key's memory registrations
+(which belong to one device) are reused, moving on to the next device only while the owner has
+more than half its in-flight cap outstanding. A client that wants N EFA's worth of throughput on its own side still
 binds N local interfaces; that choice stays with the client.
 
 # RESP: control channel

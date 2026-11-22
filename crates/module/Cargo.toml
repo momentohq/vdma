@@ -20,6 +20,7 @@ tracing-cache          = { workspace = true }
 tracing-console-host   = { workspace = true }
 valkey-module          = { workspace = true }
 valkey-module-macros   = { workspace = true }
+xxhash-rust            = { workspace = true }
 
 [dev-dependencies]
 valkey-module          = { workspace = true, features = ["enable-system-alloc"] }

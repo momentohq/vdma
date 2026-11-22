@@ -122,6 +122,8 @@ pub struct FabricService<TContext: Send + 'static> {
     /// Pins on the worker endpoint's domain, for [`Self::register`] on the caller's thread. `None`
     /// when the provider needs no local registrations (tcp).
     caller_regions: Option<LocalRegions>,
+    /// Transfers the worker keeps posted at once; more than this queue behind them.
+    in_flight_cap: usize,
 }
 
 impl<TContext: Send + 'static> std::fmt::Debug for FabricService<TContext> {
@@ -171,12 +173,13 @@ impl<TContext: Send + 'static> FabricService<TContext> {
             })
             .map_err(|error| DmaError::Fabric(format!("failed to spawn fabric worker: {error}")))?;
         match ready.wait() {
-            Some(Ok((address, caller_regions))) => Ok(Self {
+            Some(Ok((address, caller_regions, in_flight_cap))) => Ok(Self {
                 sender: Some(sender),
                 dma_worker_handle: Some(handle),
                 address,
                 outstanding,
                 caller_regions,
+                in_flight_cap,
             }),
             Some(Err(error)) => {
                 let _ = handle.join();
@@ -199,6 +202,11 @@ impl<TContext: Send + 'static> FabricService<TContext> {
     /// caller balances on: it rises the moment work is handed over, not when it reaches the wire.
     pub fn outstanding(&self) -> usize {
         self.outstanding.load(Ordering::Relaxed)
+    }
+
+    /// Transfers the worker keeps posted at once. [`Self::outstanding`] past this is queued.
+    pub fn in_flight_cap(&self) -> usize {
+        self.in_flight_cap
     }
 
     /// Submit a transfer, whose completion is handed back in a batch when it finishes. If the worker

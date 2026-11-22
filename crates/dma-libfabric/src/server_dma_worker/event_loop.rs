@@ -29,9 +29,9 @@ use crate::server::WorkerMessage;
 /// batch, and so one downstream lock acquisition, accumulates.
 const TARGET_COMPLETIONS: usize = 10;
 
-/// The worker's readiness signal: its endpoint's fabric address, and the handle callers pin with
-/// when the provider needs local registrations.
-pub(crate) type WorkerReady = (Vec<u8>, Option<LocalRegions>);
+/// The worker's readiness signal: its endpoint's fabric address, the handle callers pin with when
+/// the provider needs local registrations, and how many transfers it keeps in flight at once.
+pub(crate) type WorkerReady = (Vec<u8>, Option<LocalRegions>, usize);
 
 pub fn worker_main<T: Operands + Send + 'static>(
     configuration: Configuration,
@@ -45,28 +45,30 @@ pub fn worker_main<T: Operands + Send + 'static>(
     let quiesce_pointer = quiesce.as_mut_ptr();
     // The endpoint's fabric address doubles as the readiness signal — clients insert it via
     // dma.hello so the server can RMA against them on efa-direct.
-    let endpoint = match LibfabricEndpoint::open(&configuration, configuration.bind.as_deref())
-        .and_then(|endpoint| {
-            // Liveness probes land on the quiesce byte too.
-            if (configuration.quiesce_writes || configuration.liveness_probe.is_some())
-                && let Some(regions) = endpoint.caller_regions()
-            {
-                regions.pin(quiesce_pointer as usize, quiesce.len())?;
+    let (endpoint, cap) =
+        match LibfabricEndpoint::open(&configuration, configuration.bind.as_deref()).and_then(
+            |endpoint| {
+                // Liveness probes land on the quiesce byte too.
+                if (configuration.quiesce_writes || configuration.liveness_probe.is_some())
+                    && let Some(regions) = endpoint.caller_regions()
+                {
+                    regions.pin(quiesce_pointer as usize, quiesce.len())?;
+                }
+                let address = endpoint.local_address()?;
+                Ok((endpoint, address))
+            },
+        ) {
+            Ok((endpoint, address)) => {
+                let cap = in_flight_cap(&endpoint, configuration.max_in_flight);
+                ready.send(Ok((address, endpoint.caller_regions(), cap)));
+                (endpoint, cap)
             }
-            let address = endpoint.local_address()?;
-            Ok((endpoint, address))
-        }) {
-        Ok((endpoint, address)) => {
-            ready.send(Ok((address, endpoint.caller_regions())));
-            endpoint
-        }
-        Err(error) => {
-            ready.send(Err(error));
-            return;
-        }
-    };
+            Err(error) => {
+                ready.send(Err(error));
+                return;
+            }
+        };
 
-    let cap = in_flight_cap(&endpoint, configuration.max_in_flight);
     let again = -(FI_EAGAIN as isize);
     let progress_deadline = configuration.progress_deadline;
     let mut worker = Worker {
