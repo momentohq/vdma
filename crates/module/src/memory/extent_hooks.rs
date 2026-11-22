@@ -12,7 +12,8 @@
 //! so deregistration cannot race an in-flight descriptor.
 
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory::{huge_arena, jemalloc};
 
@@ -96,8 +97,8 @@ pub struct RegionHooksReport {
     pub huge_arena_oversize_threshold: usize,
 }
 
-/// Capture jemalloc's default hooks, arm [`ensure_covered`], and tune the huge arena. Call once at
-/// startup.
+/// Capture jemalloc's default hooks, tune the huge arena, and arm [`ensure_covered`] to give every
+/// other arena it hooks the same `oversize_threshold`. Call once at startup.
 ///
 /// Arenas are hooked lazily, on the registration path ([`ensure_covered`]), so an operand cannot be
 /// registered in an unhooked arena and no startup scan is needed. Tuning must happen here — see
@@ -128,7 +129,8 @@ pub fn install(
 
     let huge_arena = huge_arena::tune(huge_arena_decay_ms, huge_arena_oversize_threshold);
 
-    ARMED.store(true, Ordering::Release);
+    // Arming publishes DEFAULT and WRAPPED to every thread that later sees it set.
+    let _ = ARMED.set(huge_arena_oversize_threshold);
     RegionHooksReport {
         mode: RegionMode::Cached,
         huge_arena,
@@ -137,21 +139,51 @@ pub fn install(
     }
 }
 
-/// Whether [`install`] captured jemalloc's defaults. Until it has, [`WRAPPED`] would chain to
-/// nothing, so no arena may be hooked and nothing may be cached.
-static ARMED: AtomicBool = AtomicBool::new(false);
+/// The `oversize_threshold` every hooked arena gets, set once [`install`] has captured jemalloc's
+/// defaults. Until then [`WRAPPED`] would chain to nothing, so no arena may be hooked and nothing
+/// cached.
+static ARMED: OnceLock<usize> = OnceLock::new();
 
-/// Hook the arena backing this operand if it isn't already, and say whether it is now covered.
+/// One bit per arena index already hooked, so an operation costs no `mallctl` once its arena has
+/// been seen. Past its end an arena is set up on every call.
+static HOOKED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Hook the arena backing this operand and raise its `oversize_threshold` if that isn't done
+/// already, and say whether it is now covered.
 ///
 /// This is what makes a [`dma_libfabric::CacheableSpan`] over `pointer` honest: only a hooked arena
 /// reports its pages to [`dma_libfabric::invalidate`] before reclaiming them. jemalloc creates
 /// arenas lazily as threads bind to them, and an unhooked one holding a registered operand would
 /// skip deregistration on free and leave the registration stale. Called before the operand is
-/// registered, so coverage cannot lag the registration. The `arena.<i>.extent_hooks` write is
-/// idempotent.
+/// registered, so coverage cannot lag the registration.
+///
+/// Operands live in ordinary arenas too, whose 8 MiB default purges a freed value on free
+/// ([`huge_arena::raise_oversize_threshold`]). Both writes are idempotent.
 pub fn ensure_covered(pointer: *mut u8) -> bool {
-    ARMED.load(Ordering::Acquire)
-        && jemalloc::arena_of(pointer.cast::<c_void>()).is_some_and(write_extent_hooks)
+    let Some(&oversize_threshold) = ARMED.get() else {
+        return false;
+    };
+    let Some(arena) = jemalloc::arena_of(pointer.cast::<c_void>()) else {
+        return false;
+    };
+    let hooked = HOOKED
+        .get(arena as usize / 64)
+        .map(|word| (word, 1 << (arena % 64)));
+    if let Some((word, bit)) = hooked
+        && 0 != word.load(Ordering::Acquire) & bit
+    {
+        return true;
+    }
+    if !write_extent_hooks(arena) {
+        return false;
+    }
+    huge_arena::raise_oversize_threshold(arena, oversize_threshold);
+    // Set only once the hooks are written, so a thread that sees it never registers into an
+    // unhooked arena.
+    if let Some((word, bit)) = hooked {
+        word.fetch_or(bit, Ordering::Release);
+    }
+    true
 }
 
 unsafe extern "C" fn wrapped_dalloc(
