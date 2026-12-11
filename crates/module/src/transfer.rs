@@ -10,7 +10,7 @@
 //!   no-copy `StringSet` only once the optional CRC checks out, so the keyspace never sees a
 //!   half-written or corrupt value.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dma_libfabric::{
@@ -26,7 +26,7 @@ use linkme::distributed_slice;
 use valkey_module::server_events::{CLIENT_CHANGED_SERVER_EVENTS_LIST, ClientChangeSubevent};
 
 use crate::valkey_error::command_error;
-use crate::{memory, static_state, valkey_logger};
+use crate::{memory, routing, static_state, valkey_logger};
 
 /// The per-op token carried to the worker and back, holding the valkey handles needed to finish the
 /// transfer. They are dereferenced only under the GIL, in [`finish_under_gil`].
@@ -124,10 +124,6 @@ impl HeldValue {
 /// Only valkey's single command thread starts these, so the lazy init cannot race.
 static FABRIC_SERVICES: OnceLock<Vec<FabricService<OpToken>>> = OnceLock::new();
 
-/// Rotates between equally loaded devices, so a burst of same-depth choices spreads instead of
-/// stacking on the lowest index.
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
 /// Start one worker per discovered EFA device, or a single worker for other providers and when
 /// discovery finds nothing. Every worker is a candidate for every transfer.
 fn start_services(
@@ -162,7 +158,7 @@ fn start_services(
         context,
         &format!(
             "valkey-dma: discovered {} EFA device(s) {domains:?}; starting one worker per device, \
-             advertising all of them and serving each transfer on the least loaded",
+             advertising all of them and serving each key on the device its hash owns",
             domains.len()
         ),
     );
@@ -192,20 +188,21 @@ fn fabric_services(context: &Context) -> Result<&'static [FabricService<OpToken>
         .ok_or_else(|| DmaError::Fabric("fabric services unavailable".into()))
 }
 
-/// The device with the least work outstanding, chosen per operation. Every worker's address is
-/// advertised by `dma.hello`, so any of them may initiate against a client and none is pinned to one.
-/// Ties rotate through `NEXT`, which matters at low load where every device reads zero.
-fn least_loaded_server(context: &Context) -> Result<&'static FabricService<OpToken>, DmaError> {
+/// The device serving `key`: the one its hash owns, unless more than half that device's in-flight
+/// cap is outstanding, then the next in turn that isn't. Every worker's address is advertised by
+/// `dma.hello`, so any of them may initiate against a client. Staying on the owner reuses the key's
+/// registrations, which belong to one device; see [`routing`].
+fn server_for_key(
+    context: &Context,
+    key: &ValkeyString,
+) -> Result<&'static FabricService<OpToken>, DmaError> {
     let servers = fabric_services(context)?;
-    let rotation = NEXT.fetch_add(1, Ordering::Relaxed);
-    servers
-        .iter()
-        .enumerate()
-        // Rotating the index before comparing makes the tie-break fall on a different device each
-        // call, since `min_by_key` keeps the first of equal keys.
-        .min_by_key(|(index, server)| (server.outstanding(), (index + rotation) % servers.len()))
-        .map(|(_, server)| server)
-        .ok_or_else(|| DmaError::Fabric("no fabric workers".into()))
+    routing::pick(
+        servers,
+        routing::owner(key.as_slice(), servers.len()),
+        |server| server.in_flight_cap() / 2 < server.outstanding(),
+    )
+    .ok_or_else(|| DmaError::Fabric("no fabric workers".into()))
 }
 
 /// Release a disconnecting client's fabric state, so its address-vector entry doesn't linger for the
@@ -436,7 +433,7 @@ pub fn dma_get(
     // Block the client, build the request, hand it to the fabric worker.
     let _submit = tracing::info_span!("submit").entered();
     let client_id = context.get_client_id();
-    let server = match least_loaded_server(context) {
+    let server = match server_for_key(context, key) {
         Ok(server) => server,
         Err(error) => return Err(command_error(error)),
     };
@@ -479,7 +476,7 @@ pub fn dma_set(
 
     let _submit = tracing::info_span!("submit").entered();
     let client_id = context.get_client_id();
-    let server = match least_loaded_server(context) {
+    let server = match server_for_key(context, &key) {
         Ok(server) => server,
         Err(error) => return Err(command_error(error)),
     };

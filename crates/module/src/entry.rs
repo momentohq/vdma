@@ -100,8 +100,9 @@ fn configure_allocator(
         context,
         &format!(
             "valkey-dma: tuned huge arena {huge} — decay window {}ms, oversize_threshold {} MiB; \
-             arenas are hooked lazily per registration (decay stays ON — hooks deregister covered \
-             pages before purge; freed values below the threshold recycle in place)",
+             other arenas are hooked lazily per registration and get the same threshold (decay stays ON — \
+             hooks deregister covered pages before purge; freed values below the threshold recycle \
+             in place)",
             report.huge_arena_decay_ms,
             report.huge_arena_oversize_threshold / (1024 * 1024),
         ),

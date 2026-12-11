@@ -37,6 +37,7 @@ tracing-cache          = { version = "0.2" }
 tracing-console-host   = { version = "0.2" }
 valkey-module          = { git = "https://github.com/kvcache/valkeymodule-rs", rev = "996534adab23b6c5ddeef80b7b6313cf0e4df37b" }
 valkey-module-macros   = { git = "https://github.com/kvcache/valkeymodule-rs", rev = "996534adab23b6c5ddeef80b7b6313cf0e4df37b" }
+xxhash-rust            = { version = "0.8", features = ["xxh3"] }
 
 [workspace.lints.rust]
 # Deny all warnings; priority -1 lets the specific lints below override the group.

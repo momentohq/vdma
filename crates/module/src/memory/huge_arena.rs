@@ -26,9 +26,18 @@ pub(crate) fn tune(decay_ms: i64, oversize_threshold: usize) -> Option<u32> {
         &jemalloc::arena_key(arena, "muzzy_decay_ms"),
         decay_ms as isize,
     );
+    raise_oversize_threshold(arena, oversize_threshold);
+    Some(arena)
+}
+
+/// Set `arena`'s purge-on-free threshold. Ordinary arenas need it too: a freed large extent that
+/// coalesces to their 8 MiB default is purged on free, on whichever thread freed it — for a SET's
+/// displaced value, the fabric worker. Their decay windows are left at jemalloc's defaults.
+///
+/// Only the purge changes. Which arena an allocation lands in is the global `opt.oversize_threshold`.
+pub(crate) fn raise_oversize_threshold(arena: u32, oversize_threshold: usize) {
     jemalloc::write(
         &jemalloc::arena_key(arena, "oversize_threshold"),
         oversize_threshold,
     );
-    Some(arena)
 }

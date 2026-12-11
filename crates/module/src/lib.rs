@@ -3,6 +3,7 @@
 mod entry;
 mod memory;
 mod observability;
+mod routing;
 mod session;
 mod static_state;
 mod transfer;
