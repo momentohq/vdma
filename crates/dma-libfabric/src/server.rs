@@ -327,6 +327,20 @@ mod tests {
     /// establishes and every post answers `-FI_EAGAIN`.
     const DEAD_PEER: [u8; 16] = [2, 0, 0, 1, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
 
+    /// A 64-byte write to `peer_address` for client 1.
+    fn transfer_to(peer_address: Vec<u8>) -> TransferRequest<Vec<u8>> {
+        TransferRequest {
+            client_id: 1,
+            peer_address,
+            remote_key: 0,
+            remote_address: 0,
+            direction: Direction::ToPeer,
+            want_checksum: false,
+            caller_context: vec![0xab; 64],
+            parent_id: None,
+        }
+    }
+
     /// The failure this deadline exists to bound: a peer that never connects must fail the
     /// transfer instead of leaving it, and its caller, waiting forever.
     #[test]
@@ -346,17 +360,7 @@ mod tests {
         });
         let server = FabricService::start(&configuration, complete, pool).expect("tcp server");
 
-        let request = TransferRequest {
-            client_id: 1,
-            peer_address: DEAD_PEER.to_vec(),
-            remote_key: 0,
-            remote_address: 0,
-            direction: Direction::ToPeer,
-            want_checksum: false,
-            caller_context: vec![0xab; 64],
-            parent_id: None,
-        };
-        assert!(server.submit(request).is_ok());
+        assert!(server.submit(transfer_to(DEAD_PEER.to_vec())).is_ok());
 
         let outcome = outcomes
             .recv_timeout(Duration::from_secs(5))
@@ -391,7 +395,11 @@ mod tests {
         (address.recv().expect("peer address"), stop)
     }
 
-    /// The address of a tcp endpoint that has closed, so nothing answers there.
+    /// The address of a tcp endpoint that has closed. The connection to it never completes, so every
+    /// post to it, a probe included, answers `-FI_EAGAIN`: on tcp it looks like a full transmit
+    /// queue. tcp has no peer that takes a probe and never answers, since the connection only
+    /// completes once the target polls, so a probe's dead verdict isn't tested here; on efa the
+    /// device accepts the read and holds it.
     fn closed_peer() -> Vec<u8> {
         server().local_address().to_vec()
     }
@@ -432,43 +440,56 @@ mod tests {
         answer.expect("a live peer answers the probe");
     }
 
-    /// The hello is where an unreachable client should find out, before it sends a transfer.
+    /// The hello is where an unreachable client should find out, before it sends a transfer. A probe
+    /// that can't be posted before its deadline fails the hello then, rather than leaving it
+    /// waiting, but as busy: a full transmit queue says nothing about the peer.
     #[test]
-    fn a_hello_to_a_dead_peer_fails_at_the_probe_deadline() {
+    fn a_hello_whose_probe_never_posts_fails_busy() {
         let (server, _outcomes) = probing_server(Duration::from_millis(50));
         let error = server
             .add_peer(1, &closed_peer())
-            .expect_err("nothing answers a closed endpoint");
+            .expect_err("nothing is ever posted to a closed endpoint");
         assert!(
-            error.to_string().contains("liveness probe"),
-            "the probe failed it, got {error}"
+            error.to_string().contains("busy"),
+            "the probe never went out, got {error}"
         );
     }
 
-    /// A transfer to a peer that never answers fails on the probe, never posted, rather than at
-    /// the much longer progress deadline.
+    /// A transfer whose peer's probe never posts fails on the probe deadline, never posted itself,
+    /// rather than at the much longer progress deadline.
     #[test]
-    fn a_transfer_to_a_dead_peer_fails_on_its_probe() {
+    fn a_transfer_whose_probe_never_posts_fails_busy() {
         let (server, outcomes) = probing_server(Duration::from_millis(50));
-        let request = TransferRequest {
-            client_id: 1,
-            peer_address: closed_peer(),
-            remote_key: 0,
-            remote_address: 0,
-            direction: Direction::ToPeer,
-            want_checksum: false,
-            caller_context: vec![0xab; 64],
-            parent_id: None,
-        };
-        assert!(server.submit(request).is_ok());
+        assert!(server.submit(transfer_to(closed_peer())).is_ok());
 
         let outcome = outcomes
             .recv_timeout(Duration::from_secs(5))
             .expect("a completion well inside the progress deadline");
-        let error = outcome.expect_err("a dead peer must fail");
+        let error = outcome.expect_err("an unprobed peer must fail");
         assert!(
-            error.to_string().contains("liveness probe"),
-            "the probe failed it, got {error}"
+            error.to_string().contains("busy"),
+            "the probe never went out, got {error}"
+        );
+    }
+
+    /// A busy probe leaves its peer to be probed again rather than marked dead: a transfer after
+    /// it waits on a fresh probe instead of failing at once as unreachable.
+    #[test]
+    fn a_busy_peer_is_not_marked_dead() {
+        let (server, outcomes) = probing_server(Duration::from_millis(50));
+        let peer = closed_peer();
+        server
+            .add_peer(1, &peer)
+            .expect_err("nothing is ever posted to a closed endpoint");
+        assert!(server.submit(transfer_to(peer)).is_ok());
+
+        let outcome = outcomes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a completion well inside the progress deadline");
+        let error = outcome.expect_err("an unprobed peer must fail");
+        assert!(
+            error.to_string().contains("busy"),
+            "probed again, not failed as dead, got {error}"
         );
     }
 

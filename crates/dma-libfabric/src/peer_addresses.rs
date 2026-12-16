@@ -130,13 +130,14 @@ pub struct RegisteredAddress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Liveness {
-    /// Inserted, and nothing has been asked of it yet.
+    /// Inserted, and nothing has been asked of it yet, or its last probe was held up.
     Unprobed,
     /// A liveness probe is out, and the peer's transfers wait for it.
     Probing,
     /// It answered.
     Alive,
-    /// It didn't answer, so nothing more is posted to it. Sticks until the entry is released.
+    /// It didn't answer, so nothing more is posted to it. Sticks until the entry is released or a
+    /// hello probes it again.
     Dead,
 }
 

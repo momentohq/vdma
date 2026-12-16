@@ -13,11 +13,23 @@ use crate::peer_addresses::{Liveness, RegisteredAddress};
 use crate::probe::{Parked, Probes, Waiting};
 use crate::server::WorkerMessage;
 
-/// How a liveness probe came out.
+/// How a liveness probe went.
 pub(super) enum Verdict {
     Alive,
-    /// Why, for the transfers and hellos failed because of it.
     Dead(String),
+    /// The probe didn't send before its deadline. A peer shouldn't be killed just because it
+    /// has a full transfer queue, or at least it should be killed knowing that the queue was full.
+    Busy(String),
+}
+
+impl Verdict {
+    fn liveness(&self) -> Liveness {
+        match self {
+            Verdict::Alive => Liveness::Alive,
+            Verdict::Dead(_) => Liveness::Dead,
+            Verdict::Busy(_) => Liveness::Unprobed,
+        }
+    }
 }
 
 /// Everything the fabric worker owns between passes, besides what the post-and-reap loop keeps
@@ -62,8 +74,7 @@ impl<T: Operands> Worker<'_, T> {
                 };
                 match peer.liveness() {
                     Liveness::Alive => reply.send(Ok(())),
-                    Liveness::Dead => reply.send(Err(peer_unreachable())),
-                    Liveness::Unprobed | Liveness::Probing => {
+                    Liveness::Unprobed | Liveness::Probing | Liveness::Dead => {
                         probes.park(&peer, Parked::Reply(reply));
                     }
                 }
@@ -105,26 +116,25 @@ impl<T: Operands> Worker<'_, T> {
     /// Release everything waiting on a probe that has come out one way or the other.
     pub(super) fn settle(&mut self, waiting: Waiting<Prepared<T>>, verdict: Verdict) {
         let Waiting { peer, parked, .. } = waiting;
-        match &verdict {
-            Verdict::Alive => peer.set_liveness(Liveness::Alive),
+        peer.set_liveness(verdict.liveness());
+        let failure = match verdict {
+            Verdict::Alive => None,
             Verdict::Dead(reason) => {
                 tracing::warn!("peer {} is unreachable: {reason}", peer.handle());
-                peer.set_liveness(Liveness::Dead);
+                Some(format!("peer unreachable: {reason}"))
             }
-        }
+            Verdict::Busy(reason) => Some(format!("peer busy: {reason}")),
+        };
         for parked in parked {
-            match (parked, &verdict) {
-                (Parked::Transfer(prepared), Verdict::Alive) => self.pending.push_back(prepared),
-                (Parked::Transfer(prepared), Verdict::Dead(reason)) => {
-                    self.fail(
-                        prepared,
-                        DmaError::Transfer(format!("peer unreachable: {reason}")),
-                    );
+            match (parked, &failure) {
+                (Parked::Transfer(prepared), None) => self.pending.push_back(prepared),
+                (Parked::Transfer(prepared), Some(failure)) => {
+                    self.fail(prepared, DmaError::Transfer(failure.clone()));
                 }
-                (Parked::Reply(reply), Verdict::Alive) => reply.send(Ok(())),
-                (Parked::Reply(reply), Verdict::Dead(reason)) => reply.send(Err(
-                    DmaError::Transfer(format!("peer unreachable: {reason}")),
-                )),
+                (Parked::Reply(reply), None) => reply.send(Ok(())),
+                (Parked::Reply(reply), Some(failure)) => {
+                    reply.send(Err(DmaError::Transfer(failure.clone())));
+                }
             }
         }
     }
@@ -148,10 +158,7 @@ impl<T: Operands> Worker<'_, T> {
             Some(waiting) => self.settle(waiting, verdict),
             // Its deadline already failed what waited on it. A late answer still decides whether
             // anything more is posted to it.
-            None => peer.set_liveness(match verdict {
-                Verdict::Alive => Liveness::Alive,
-                Verdict::Dead(_) => Liveness::Dead,
-            }),
+            None => peer.set_liveness(verdict.liveness()),
         }
     }
 
@@ -237,4 +244,68 @@ impl<T: Operands> Worker<'_, T> {
 
 fn peer_unreachable() -> DmaError {
     DmaError::Transfer("peer unreachable: it didn't answer a liveness probe or a transfer".into())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use super::Worker;
+    use crate::configuration::{Configuration, Provider};
+    use crate::endpoint::LibfabricEndpoint;
+    use crate::peer_addresses::Liveness;
+    use crate::probe::Probes;
+    use crate::reply::reply;
+    use crate::server::WorkerMessage;
+    use crate::server_dma_worker::ledger::Ledger;
+
+    /// A hello to a peer already marked dead probes it again rather than failing at once, so a
+    /// client whose path recovers isn't locked out while any connection from its address is open.
+    /// The mark is set by hand: tcp never produces one from a probe, since a probe there is either
+    /// answered or never posted.
+    #[test]
+    fn a_hello_to_a_dead_peer_probes_it_again() {
+        let configuration = Configuration {
+            providers: vec![Provider::Tcp],
+            bind: Some("127.0.0.1".to_string()),
+            ..Configuration::default()
+        };
+        let endpoint =
+            LibfabricEndpoint::open(&configuration, Some("127.0.0.1")).expect("tcp endpoint");
+        let address = endpoint.local_address().expect("local address");
+        let outstanding = AtomicUsize::new(0);
+        let mut worker: Worker<'_, Vec<u8>> = Worker {
+            endpoint,
+            ledger: Ledger::new(&outstanding),
+            pending: VecDeque::new(),
+            quiescing: VecDeque::new(),
+            completions: Vec::new(),
+            probes: Some(Probes::new(Duration::from_secs(5))),
+            quiesce_writes: false,
+        };
+        let peer = worker
+            .endpoint
+            .insert_peer(1, &address)
+            .expect("insert the peer");
+        peer.set_liveness(Liveness::Dead);
+
+        let (answer, _waiting) = reply();
+        worker.intake(WorkerMessage::AddPeer {
+            client_id: 1,
+            address,
+            reply: answer,
+        });
+        assert_eq!(
+            Liveness::Probing,
+            peer.liveness(),
+            "the hello started a fresh probe"
+        );
+
+        // Address-vector entries before the endpoint that holds them.
+        drop(peer);
+        worker.probes = None;
+    }
 }

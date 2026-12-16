@@ -59,6 +59,13 @@ pub(crate) struct Waiting<P> {
     pub(crate) parked: Vec<Parked<P>>,
 }
 
+impl<P> Waiting<P> {
+    /// Whether its probe was posted yet.
+    pub(crate) fn posted(&self) -> bool {
+        self.posted
+    }
+}
+
 /// Every peer with a probe out.
 pub(crate) struct Probes<P> {
     deadline: Duration,

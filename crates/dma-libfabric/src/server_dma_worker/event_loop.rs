@@ -114,10 +114,14 @@ pub fn worker_main<T: Operands + Send + 'static>(
                 worker.settle(waiting, Verdict::Dead(error.to_string()));
             }
             for waiting in expired {
-                worker.settle(
-                    waiting,
-                    Verdict::Dead(format!("no answer to a liveness probe within {deadline:?}")),
-                );
+                let verdict = if waiting.posted() {
+                    Verdict::Dead(format!("no answer to a liveness probe within {deadline:?}"))
+                } else {
+                    Verdict::Busy(format!(
+                        "the transmit queue was full for {deadline:?}. Probe never posted"
+                    ))
+                };
+                worker.settle(waiting, verdict);
             }
         }
 
